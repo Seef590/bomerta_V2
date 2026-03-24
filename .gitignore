@@ -1,0 +1,105 @@
+# ======================
+# 🔐 CONFIG SENSIBLE
+# ======================
+config/settings.json
+config/*.secret.json
+.env
+.env.*
+
+# ======================
+# 🧠 DATABASE / EXPORTS
+# ======================
+*.sql
+*.sqlite
+*.db
+
+# ======================
+# 📁 DATA & DOWNLOADS
+# ======================
+downloads/
+data/
+tmp/
+cache/
+output/
+
+# ======================
+# 📜 LOGS
+# ======================
+*.log
+logs/
+debug.log
+
+# ======================
+# 🍪 COOKIES / SESSIONS
+# ======================
+cookies.txt
+cookies/
+sessions/
+*.session
+
+# ======================
+# 🌐 PROXIES / ACCOUNTS
+# ======================
+proxies.txt
+accounts.txt
+accounts/
+tokens/
+*.token
+
+# ======================
+# ⚙️ PYTHON
+# ======================
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.pkl
+
+# Virtual env
+venv/
+.env/
+.venv/
+
+# ======================
+# 🛠️ OS FILES
+# ======================
+.DS_Store
+Thumbs.db
+
+# ======================
+# 🧪 IDE / EDITOR
+# ======================
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ======================
+# 📦 BUILD / DIST
+# ======================
+build/
+dist/
+*.egg-info/
+
+# ======================
+# 📥 BINAIRES / EXE
+# ======================
+*.exe
+*.zip
+*.rar
+*.7z
+
+# ======================
+# 🎥 MEDIA TEMP
+# ======================
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.webm
+
+# ======================
+# 🧾 PATH FILES
+# ======================
+yt_dlp_path.txt
+ffmpeg_path.txt
