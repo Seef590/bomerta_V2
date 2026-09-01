@@ -1,0 +1,1048 @@
+# Bomerta_YouTube.py - Système YouTube Complet - VERSION HAUTE QUALITÉ
+
+import os
+import sys
+import json
+import csv
+import subprocess
+import shutil
+import time
+import re
+from pathlib import Path
+from datetime import datetime
+
+# ========== CONFIGURATION ==========
+SCRIPT_PATH = Path(__file__).resolve()
+ROOT = SCRIPT_PATH.parent.parent
+SCRIPTS_DIR = ROOT / "scripts"
+DOSSIER_DONNEES = ROOT / "donnees"
+DOSSIER_TELECHARGEMENTS = ROOT / "telechargements"
+DOSSIER_TEMP = ROOT / "temp"
+
+print(f"📁 Chemin racine détecté: {ROOT}")
+print(f"📁 Scripts: {SCRIPTS_DIR}")
+
+# Création des dossiers
+for dossier in [DOSSIER_DONNEES, DOSSIER_TELECHARGEMENTS, DOSSIER_TEMP]:
+    dossier.mkdir(parents=True, exist_ok=True)
+    print(f"📁 Dossier créé/vérifié: {dossier}")
+
+# ========== VÉRIFICATION FFMPEG ==========
+def verifier_ffmpeg():
+    """Vérifier si FFmpeg est installé et fonctionnel"""
+    try:
+        result = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            print("✅ FFmpeg est installé et fonctionnel")
+            # Extraire la version
+            for line in result.stdout.split('\n'):
+                if "ffmpeg version" in line:
+                    print(f"   Version: {line.split('ffmpeg version')[1].split(' ')[1]}")
+                    break
+            return True
+        else:
+            print("⚠️  FFmpeg présente des problèmes")
+            return False
+    except FileNotFoundError:
+        print("❌ FFmpeg n'est pas installé")
+        print("📥 Téléchargement recommandé: https://ffmpeg.org/download.html")
+        print("   ou via winget: winget install Gyan.FFmpeg")
+        return False
+    except Exception as e:
+        print(f"⚠️  Erreur avec FFmpeg: {e}")
+        return False
+
+# ========== DÉTECTION YT-DLP ==========
+def trouver_yt_dlp():
+    """Trouver yt-dlp automatiquement"""
+    print("🔍 Recherche de yt-dlp...")
+    
+    # Essayer d'abord via pip
+    try:
+        cmd_test = ["yt-dlp", "--version"]
+        result = subprocess.run(cmd_test, capture_output=True, text=True, timeout=30)
+        if result.returncode == 0:
+            print(f"✅ yt-dlp trouvé: {result.stdout.strip()}")
+            return "yt-dlp"
+    except:
+        pass
+    
+    # Essayer l'exécutable local
+    chemins_possibles = [
+        ROOT / "yt-dlp.exe",
+        SCRIPTS_DIR / "yt-dlp.exe",
+        Path.home() / "Desktop" / "yt-dlp.exe",
+    ]
+    
+    for chemin in chemins_possibles:
+        if chemin.exists():
+            print(f"✅ yt-dlp.exe trouvé: {chemin}")
+            return str(chemin)
+    
+    # Si rien n'est trouvé
+    print("❌ yt-dlp non trouvé")
+    print("📥 Solutions:")
+    print("1. Téléchargez: https://github.com/yt-dlp/yt-dlp/releases")
+    print("2. Installez via: pip install yt-dlp")
+    print(f"3. Placez yt-dlp.exe dans {ROOT}\\")
+    sys.exit(1)
+
+YT_DLP_COMMAND = trouver_yt_dlp()
+ffmpeg_disponible = verifier_ffmpeg()
+
+# ========== FONCTIONS DE BASE ==========
+def effacer_ecran():
+    os.system('cls' if os.name == 'nt' else 'clear')
+
+def pause():
+    input("\nAppuyez sur Entrée pour continuer...")
+
+def executer_commande(cmd, timeout=600, capture_output=True):
+    """Exécuter une commande et retourner le résultat"""
+    try:
+        if capture_output:
+            result = subprocess.run(cmd, capture_output=True, text=True, 
+                                  timeout=timeout, shell=False, encoding='utf-8', errors='ignore')
+        else:
+            print(f"🚀 Exécution: {' '.join(str(c) for c in cmd[:3])}...")
+            result = subprocess.run(cmd, timeout=timeout, shell=False)
+            return result.returncode, "", ""
+            
+        return result.returncode, result.stdout, result.stderr
+    except subprocess.TimeoutExpired:
+        return -1, "", "Timeout"
+    except Exception as e:
+        return -1, "", str(e)
+
+# ========== GESTION UTILISATEURS ==========
+def liste_utilisateurs():
+    """Lister tous les utilisateurs"""
+    if not DOSSIER_DONNEES.exists():
+        return []
+    return sorted([d.name for d in DOSSIER_DONNEES.iterdir() if d.is_dir()])
+
+def creer_utilisateur(nom):
+    """Créer un nouvel utilisateur"""
+    nom = nom.lstrip('@').strip()
+    if not nom:
+        print("❌ Nom d'utilisateur invalide")
+        return False
+    
+    dossier_utilisateur = DOSSIER_DONNEES / nom
+    if dossier_utilisateur.exists():
+        print("❌ Cet utilisateur existe déjà")
+        return False
+    
+    dossier_utilisateur.mkdir(parents=True, exist_ok=True)
+    
+    # Créer les fichiers vides
+    (dossier_utilisateur / "fil.csv").touch()
+    (dossier_utilisateur / "fil_shorts.csv").touch()
+    (dossier_utilisateur / "telecharges.json").touch()
+    
+    # État initial vide
+    etat_initial = {"ancre_haut": None, "ancre_bas": None}
+    
+    with open(dossier_utilisateur / "etat.json", "w", encoding="utf-8") as f:
+        json.dump(etat_initial, f, indent=2, ensure_ascii=False)
+    
+    with open(dossier_utilisateur / "etat_shorts.json", "w", encoding="utf-8") as f:
+        json.dump(etat_initial, f, indent=2, ensure_ascii=False)
+    
+    print(f"✅ Utilisateur @{nom} créé avec succès!")
+    return True
+
+def supprimer_utilisateur(nom):
+    """Supprimer un utilisateur"""
+    dossier_utilisateur = DOSSIER_DONNEES / nom
+    dossier_downloads = DOSSIER_TELECHARGEMENTS / nom
+    
+    if not dossier_utilisateur.exists():
+        print("❌ Utilisateur non trouvé")
+        return False
+    
+    try:
+        if dossier_utilisateur.exists():
+            shutil.rmtree(dossier_utilisateur)
+        if dossier_downloads.exists():
+            shutil.rmtree(dossier_downloads)
+        print(f"✅ Utilisateur @{nom} supprimé!")
+        return True
+    except Exception as e:
+        print(f"❌ Erreur lors de la suppression: {e}")
+        return False
+
+# ========== CONSTRUCTEUR FIL ==========
+def construire_fil_youtube(utilisateur, type_fil="videos"):
+    """Construire le fil YouTube ou Shorts"""
+    nom_utilisateur = utilisateur.lstrip('@')
+    
+    if type_fil == "videos":
+        urls_a_essayer = [
+            f"https://www.youtube.com/@{nom_utilisateur}/videos",
+            f"https://www.youtube.com/@{nom_utilisateur}/streams",
+            f"https://www.youtube.com/@{nom_utilisateur}"
+        ]
+        fichier_sortie = DOSSIER_DONNEES / nom_utilisateur / "fil.csv"
+        nom_type = "vidéos"
+        filtre_duree = "duration > 60"
+    else:
+        urls_a_essayer = [
+            f"https://www.youtube.com/@{nom_utilisateur}/shorts",
+            f"https://www.youtube.com/@{nom_utilisateur}/streams",
+            f"https://www.youtube.com/@{nom_utilisateur}"
+        ]
+        fichier_sortie = DOSSIER_DONNEES / nom_utilisateur / "fil_shorts.csv"
+        nom_type = "shorts"
+        filtre_duree = "duration <= 65"
+    
+    print(f"📡 Récupération des {nom_type} pour @{nom_utilisateur}...")
+    
+    videos = []
+    url_finale = None
+    
+    for url in urls_a_essayer:
+        print(f"🔗 Essai avec: {url}")
+        
+        cmd = [
+            YT_DLP_COMMAND,
+            "--dump-json",
+            "--flat-playlist",
+            "--playlist-end", "200",
+            "--match-filter", filtre_duree,
+            "--no-warnings",
+            "--ignore-errors",
+            "--extractor-args", "youtube:skip=webpage",
+            url
+        ]
+        
+        code, stdout, stderr = executer_commande(cmd, timeout=600)
+        
+        if code == 0 and stdout.strip():
+            print(f"✅ URL fonctionnelle trouvée!")
+            url_finale = url
+            break
+        else:
+            print(f"⚠️  Échec avec cette URL: {stderr[:100]}")
+    
+    if not url_finale:
+        print(f"❌ Aucun URL fonctionnel trouvé pour @{nom_utilisateur}")
+        return False
+    
+    # Traiter la sortie JSON
+    if stdout.strip():
+        for ligne in stdout.strip().split('\n'):
+            if ligne.strip():
+                try:
+                    data = json.loads(ligne)
+                    video_id = data.get('id', '')
+                    
+                    if not video_id:
+                        continue
+                        
+                    url_video = f"https://www.youtube.com/watch?v={video_id}"
+                    titre = data.get('title', 'Sans titre')
+                    durée = data.get('duration', 0)
+                    
+                    # Vérifier si c'est un short
+                    is_short = False
+                    if type_fil == "shorts":
+                        if 0 < durée <= 65:
+                            is_short = True
+                        elif 'shorts' in titre.lower() or '#short' in titre.lower():
+                            is_short = True
+                        elif '/shorts/' in data.get('webpage_url', ''):
+                            is_short = True
+                    
+                    if (type_fil == "videos" and not is_short) or (type_fil == "shorts" and is_short):
+                        videos.append([video_id, url_video, titre, durée])
+                            
+                except json.JSONDecodeError:
+                    continue
+    
+    print(f"📊 {len(videos)} {nom_type} trouvés")
+    
+    if not videos:
+        print(f"⚠️  Aucun {nom_type} trouvé avec les filtres actuels")
+        
+        with open(fichier_sortie, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            writer.writerow(['id', 'url', 'titre', 'durée'])
+        
+        return False
+    
+    # Éliminer les doublons
+    seen_ids = set()
+    unique_videos = []
+    for video in videos:
+        video_id = video[0]
+        if video_id not in seen_ids:
+            seen_ids.add(video_id)
+            unique_videos.append(video)
+    
+    print(f"🔍 Après déduplication: {len(unique_videos)} {nom_type} uniques")
+    
+    # Sauvegarder dans CSV
+    with open(fichier_sortie, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow(['id', 'url', 'titre', 'durée'])
+        writer.writerows(unique_videos)
+    
+    print(f"✅ {len(unique_videos)} {nom_type} sauvegardés dans {fichier_sortie}")
+    
+    # Afficher un échantillon
+    if unique_videos:
+        print(f"\n📋 Échantillon des {min(10, len(unique_videos))} {nom_type}:")
+        for i, video in enumerate(unique_videos[:10]):
+            titre = video[2][:70] + "..." if len(video[2]) > 70 else video[2]
+            durée = f"{video[3]}s" if video[3] else "N/A"
+            print(f"   {i+1:2d}. {titre} ({durée})")
+    
+    return True
+
+# ========== GESTION DES VIDÉOS TÉLÉCHARGÉES ==========
+def charger_telecharges(utilisateur):
+    """Charger la liste des vidéos déjà téléchargées"""
+    fichier = DOSSIER_DONNEES / utilisateur / "telecharges.json"
+    
+    if not fichier.exists():
+        return {}
+    
+    try:
+        with open(fichier, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except:
+        return {}
+
+def sauvegarder_telecharge(utilisateur, video_id, info):
+    """Sauvegarder une vidéo comme téléchargée"""
+    fichier = DOSSIER_DONNEES / utilisateur / "telecharges.json"
+    telecharges = charger_telecharges(utilisateur)
+    
+    telecharges[video_id] = {
+        **info,
+        "date_telechargement": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    }
+    
+    with open(fichier, 'w', encoding='utf-8') as f:
+        json.dump(telecharges, f, indent=2, ensure_ascii=False)
+
+# ========== CHARGEMENT ET SAUVEGARDE D'ÉTAT ==========
+def charger_etat(utilisateur, type_fil="videos"):
+    """Charger l'état des ancres"""
+    if type_fil == "videos":
+        fichier = DOSSIER_DONNEES / utilisateur / "etat.json"
+    else:
+        fichier = DOSSIER_DONNEES / utilisateur / "etat_shorts.json"
+    
+    if not fichier.exists():
+        return {"ancre_haut": None, "ancre_bas": None}
+    
+    try:
+        with open(fichier, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except:
+        return {"ancre_haut": None, "ancre_bas": None}
+
+def sauvegarder_etat(utilisateur, etat, type_fil="videos"):
+    """Sauvegarder l'état des ancres"""
+    if type_fil == "videos":
+        fichier = DOSSIER_DONNEES / utilisateur / "etat.json"
+    else:
+        fichier = DOSSIER_DONNEES / utilisateur / "etat_shorts.json"
+    
+    with open(fichier, 'w', encoding='utf-8') as f:
+        json.dump(etat, f, indent=2, ensure_ascii=False)
+
+def reinitialiser_ancres(utilisateur, type_fil="both"):
+    """Réinitialiser les ancres"""
+    if type_fil == "both" or type_fil == "videos":
+        etat_videos = {"ancre_haut": None, "ancre_bas": None}
+        sauvegarder_etat(utilisateur, etat_videos, "videos")
+        print("✅ Ancres vidéos réinitialisées")
+    
+    if type_fil == "both" or type_fil == "shorts":
+        etat_shorts = {"ancre_haut": None, "ancre_bas": None}
+        sauvegarder_etat(utilisateur, etat_shorts, "shorts")
+        print("✅ Ancres shorts réinitialisées")
+
+# ========== CHARGEMENT DU FIL ==========
+def charger_fil(utilisateur, type_fil="videos"):
+    """Charger le fil depuis le CSV"""
+    if type_fil == "videos":
+        fichier = DOSSIER_DONNEES / utilisateur / "fil.csv"
+    else:
+        fichier = DOSSIER_DONNEES / utilisateur / "fil_shorts.csv"
+    
+    if not fichier.exists():
+        return []
+    
+    videos = []
+    with open(fichier, 'r', encoding='utf-8') as f:
+        reader = csv.reader(f)
+        try:
+            next(reader, None)  # Passer l'en-tête
+        except StopIteration:
+            pass
+        
+        for row in reader:
+            if len(row) >= 2:
+                videos.append({
+                    'id': row[0],
+                    'url': row[1],
+                    'titre': row[2] if len(row) > 2 else '',
+                    'durée': int(row[3]) if len(row) > 3 and row[3].isdigit() else 0
+                })
+    
+    return videos
+
+# ========== SMART MIX AMÉLIORÉ ==========
+def smart_mix_amelioré(utilisateur, nombre, type_fil="videos"):
+    """SmartMix amélioré avec évitement des doublons"""
+    print(f"🎯 SmartMix {type_fil} pour @{utilisateur}")
+    
+    fil = charger_fil(utilisateur, type_fil)
+    etat = charger_etat(utilisateur, type_fil)
+    telecharges = charger_telecharges(utilisateur)
+    
+    if not fil:
+        print("❌ Aucun contenu dans le fil")
+        return False
+    
+    print(f"📊 Fil chargé: {len(fil)} éléments")
+    print(f"📋 Déjà téléchargés: {len(telecharges)} vidéos")
+    
+    # Filtrer les vidéos déjà téléchargées
+    fil_non_telecharges = [v for v in fil if v['id'] not in telecharges]
+    print(f"📊 Vidéos non téléchargées disponibles: {len(fil_non_telecharges)}")
+    
+    # INITIALISATION si premières fois
+    if etat["ancre_haut"] is None or len(fil_non_telecharges) < nombre:
+        print("🔄 Initialisation des ancres...")
+        selection = fil_non_telecharges[:nombre]
+        if selection:
+            etat["ancre_haut"] = selection[0]['id']
+            etat["ancre_bas"] = selection[-1]['id']
+    else:
+        # Trouver les positions des ancres
+        positions = []
+        for i, video in enumerate(fil_non_telecharges):
+            if video['id'] == etat["ancre_haut"]:
+                positions.append(i)
+            if video['id'] == etat["ancre_bas"]:
+                positions.append(i)
+        
+        if len(positions) < 2:
+            print("🔍 Ancres perdues, réinitialisation...")
+            selection = fil_non_telecharges[:nombre]
+            if selection:
+                etat["ancre_haut"] = selection[0]['id']
+                etat["ancre_bas"] = selection[-1]['id']
+        else:
+            pos_haut = positions[0]
+            pos_bas = positions[-1] if len(positions) > 1 else pos_haut
+            
+            print(f"📍 Positions: Haut={pos_haut}, Bas={pos_bas}")
+            
+            # Stratégie améliorée de sélection
+            selection = []
+            
+            # 1. Prendre les nouveaux au-dessus de l'ancre haute
+            if pos_haut > 0:
+                nouveaux = fil_non_telecharges[max(0, pos_haut-10):pos_haut]
+                selection.extend(nouveaux[:min(nombre, len(nouveaux))])
+            
+            # 2. Si pas assez, prendre après l'ancre basse
+            if len(selection) < nombre:
+                manquant = nombre - len(selection)
+                suivants = fil_non_telecharges[pos_bas+1:pos_bas+1+manquant]
+                selection.extend(suivants)
+            
+            # 3. Si encore pas assez, prendre aléatoirement
+            if len(selection) < nombre:
+                manquant = nombre - len(selection)
+                indices = list(range(len(fil_non_telecharges)))
+                import random
+                random.seed(datetime.now().timestamp())
+                random_indices = random.sample(indices, min(manquant, len(indices)))
+                for idx in random_indices:
+                    if fil_non_telecharges[idx] not in selection:
+                        selection.append(fil_non_telecharges[idx])
+            
+            if selection:
+                etat["ancre_haut"] = selection[0]['id']
+                etat["ancre_bas"] = selection[-1]['id']
+    
+    sauvegarder_etat(utilisateur, etat, type_fil)
+    
+    if type_fil == "videos":
+        fichier_liens = DOSSIER_DONNEES / utilisateur / "liens_derniers.txt"
+    else:
+        fichier_liens = DOSSIER_DONNEES / utilisateur / "liens_derniers_shorts.txt"
+    
+    with open(fichier_liens, 'w', encoding='utf-8') as f:
+        for item in selection:
+            f.write(item['url'] + '\n')
+    
+    print(f"✅ {len(selection)} éléments sélectionnés (non téléchargés)")
+    print(f"📄 Liens sauvegardés dans: {fichier_liens}")
+    
+    # Afficher la sélection
+    print(f"\n📋 Sélection SmartMix:")
+    for i, item in enumerate(selection[:10]):
+        titre = item['titre'][:50] + "..." if len(item['titre']) > 50 else item['titre']
+        print(f"   {i+1:2d}. {titre}")
+    
+    return True
+
+# ========== TÉLÉCHARGEMENT HAUTE QUALITÉ AVEC FALLBACK ==========
+def telecharger_contenu(utilisateur, type_fil="videos"):
+    """Télécharger le contenu sélectionné - Version haute qualité avec fallback"""
+    if type_fil == "videos":
+        fichier_liens = DOSSIER_DONNEES / utilisateur / "liens_derniers.txt"
+        dossier_sortie = DOSSIER_TELECHARGEMENTS / utilisateur
+        nom_type = "vidéos"
+    else:
+        fichier_liens = DOSSIER_DONNEES / utilisateur / "liens_derniers_shorts.txt"
+        dossier_sortie = DOSSIER_TELECHARGEMENTS / utilisateur / "shorts"
+        nom_type = "shorts"
+    
+    if not fichier_liens.exists():
+        print(f"❌ Fichier liens manquant pour les {nom_type}")
+        return False
+    
+    with open(fichier_liens, 'r', encoding='utf-8') as f:
+        liens = [ligne.strip() for ligne in f if ligne.strip()]
+    
+    if not liens:
+        print(f"❌ Aucun lien à télécharger pour les {nom_type}")
+        return False
+    
+    print(f"📥 Téléchargement de {len(liens)} {nom_type} en haute qualité...")
+    
+    if not ffmpeg_disponible:
+        print("⚠️  FFmpeg non détecté - qualité limitée disponible")
+    
+    dossier_sortie.mkdir(parents=True, exist_ok=True)
+    
+    template = str(dossier_sortie / "%(title)s [%(id)s].%(ext)s")
+    
+    # Configuration de base
+    cmd = [
+        YT_DLP_COMMAND,
+        "--batch-file", str(fichier_liens),
+        "-o", template,
+        "--no-overwrites",
+        "--no-write-thumbnail",
+        "--embed-thumbnail",
+        "--embed-metadata",
+        "--ignore-errors",
+        "--concurrent-fragments", "5",
+        "--retries", "10",
+        "--fragment-retries", "10",
+        "--throttled-rate", "100K",
+        "--progress",
+        "--newline",
+    ]
+    
+    # Options spécifiques selon le type
+    if type_fil == "shorts":
+        # Pour les shorts: meilleure qualité disponible
+        cmd.extend([
+            "--format", "best",
+            "--match-filter", "duration <= 65",
+            "--no-playlist"
+        ])
+    else:
+        # Pour les vidéos normales: STRATÉGIE DE FALLBACK
+        # 1. Meilleure vidéo + meilleur audio (si FFmpeg disponible)
+        # 2. Meilleure vidéo (format préféré)
+        # 3. Meilleure qualité disponible
+        format_strategy = "bestvideo+bestaudio/best"
+        if ffmpeg_disponible:
+            print("✅ Utilisation de FFmpeg pour fusion vidéo+audio (qualité maximale)")
+            cmd.extend([
+                "--format", format_strategy,
+                "--merge-output-format", "mp4"
+            ])
+        else:
+            print("⚠️  FFmpeg manquant - téléchargement en qualité unique")
+            cmd.extend([
+                "--format", "best",
+                "--merge-output-format", "mp4"
+            ])
+    
+    print(f"📂 Destination: {dossier_sortie}")
+    print(f"🎯 Stratégie qualité: {cmd[cmd.index('--format')+1] if '--format' in cmd else 'Par défaut'}")
+    
+    try:
+        # Exécuter la commande avec sortie en temps réel
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='ignore',
+            bufsize=1,
+            universal_newlines=True
+        )
+        
+        telecharges_count = 0
+        for ligne in process.stdout:
+            ligne = ligne.strip()
+            if ligne:
+                # Afficher les informations de qualité
+                if '[info]' in ligne and 'format' in ligne.lower():
+                    print(f"📊 Format détecté: {ligne}")
+                elif '[download]' in ligne and 'Destination:' in ligne:
+                    print(f"📁 Fichier: {ligne.split('Destination:')[1][:60]}...")
+                elif '[download]' in ligne and '100%' in ligne:
+                    telecharges_count += 1
+                    print(f"✅ Téléchargé {telecharges_count}/{len(liens)}")
+        
+        process.wait()
+        
+        # Vérifier les fichiers téléchargés
+        fichiers = list(dossier_sortie.glob("*"))
+        videos_téléchargés = [f for f in fichiers if f.suffix in ['.mp4', '.webm', '.mkv', '.m4a', '.avi']]
+        
+        # Afficher les détails de qualité
+        print(f"\n📊 ANALYSE QUALITÉ:")
+        for video in videos_téléchargés[:5]:  # Limiter à 5 pour l'affichage
+            try:
+                # Obtenir des infos sur le fichier
+                cmd_info = [YT_DLP_COMMAND, "--dump-json", str(video)]
+                code, stdout, stderr = executer_commande(cmd_info, timeout=30)
+                if code == 0:
+                    info = json.loads(stdout)
+                    format_nom = info.get('format', 'Inconnu')
+                    hauteur = info.get('height', 'Inconnu')
+                    print(f"   • {video.name[:40]}... - {format_nom} ({hauteur}p)")
+            except:
+                pass
+        
+        # Mettre à jour la liste des téléchargements
+        for lien in liens:
+            if 'v=' in lien:
+                video_id = lien.split('v=')[1][:11]
+                for video in videos_téléchargés:
+                    if video_id in video.name:
+                        sauvegarder_telecharge(utilisateur, video_id, {
+                            "titre": video.stem,
+                            "fichier": str(video),
+                            "type": type_fil,
+                            "qualite": "haute" if ffmpeg_disponible else "standard"
+                        })
+        
+        print(f"\n📊 RÉSUMÉ:")
+        print(f"✅ {len(videos_téléchargés)} {nom_type} téléchargés")
+        print(f"📁 Dossier: {dossier_sortie}")
+        print(f"🎚️  Qualité: {'MAXIMALE (avec FFmpeg)' if ffmpeg_disponible else 'STANDARD (sans FFmpeg)'}")
+        
+        if process.returncode == 0:
+            print(f"🎉 Téléchargement terminé avec succès!")
+        else:
+            print(f"⚠️  Téléchargement terminé avec code: {process.returncode}")
+        
+        return True
+        
+    except Exception as e:
+        print(f"❌ Erreur: {e}")
+        return False
+
+# ========== FONCTIONS UTILITAIRES ==========
+def nettoyer_fil_doublons(utilisateur, type_fil="videos"):
+    """Nettoyer le fil des vidéos déjà téléchargées"""
+    telecharges = charger_telecharges(utilisateur)
+    
+    if type_fil == "videos":
+        fichier_fil = DOSSIER_DONNEES / utilisateur / "fil.csv"
+    else:
+        fichier_fil = DOSSIER_DONNEES / utilisateur / "fil_shorts.csv"
+    
+    if not fichier_fil.exists():
+        print("❌ Fichier fil non trouvé")
+        return False
+    
+    # Charger le fil
+    videos = charger_fil(utilisateur, type_fil)
+    if not videos:
+        print("❌ Aucune vidéo dans le fil")
+        return False
+    
+    # Filtrer les vidéos non téléchargées
+    videos_nouvelles = [v for v in videos if v['id'] not in telecharges]
+    
+    # Sauvegarder le fil nettoyé
+    with open(fichier_fil, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow(['id', 'url', 'titre', 'durée'])
+        for v in videos_nouvelles:
+            writer.writerow([v['id'], v['url'], v['titre'], v['durée']])
+    
+    print(f"✅ Fil nettoyé: {len(videos) - len(videos_nouvelles)} doublons supprimés")
+    print(f"📊 Reste: {len(videos_nouvelles)} vidéos")
+    
+    return True
+
+def afficher_statut_complet(utilisateur):
+    """Afficher un statut complet de l'utilisateur"""
+    print(f"\n📊 STATUT COMPLET - @{utilisateur}")
+    print("=" * 60)
+    
+    dossier_user = DOSSIER_DONNEES / utilisateur
+    if not dossier_user.exists():
+        print("❌ Dossier utilisateur non trouvé")
+        return
+    
+    # Fils
+    fil_videos = charger_fil(utilisateur, "videos")
+    fil_shorts = charger_fil(utilisateur, "shorts")
+    
+    print(f"📺 VIDÉOS: {len(fil_videos)} dans le fil")
+    print(f"🎬 SHORTS: {len(fil_shorts)} dans le fil")
+    
+    # Téléchargements
+    telecharges = charger_telecharges(utilisateur)
+    print(f"📥 TÉLÉCHARGÉS: {len(telecharges)} au total")
+    
+    # Qualité
+    qualite_haute = sum(1 for v in telecharges.values() if v.get('qualite') == 'haute')
+    qualite_standard = sum(1 for v in telecharges.values() if v.get('qualite') == 'standard')
+    print(f"   • Haute qualité: {qualite_haute}")
+    print(f"   • Standard: {qualite_standard}")
+    
+    # FFmpeg
+    print(f"🔧 FFmpeg: {'✅ Installé' if ffmpeg_disponible else '❌ Manquant'}")
+
+# ========== MENUS ==========
+def menu_principal():
+    """Menu principal"""
+    global ffmpeg_disponible  # Déclaration ajoutée ici
+    
+    while True:
+        effacer_ecran()
+        print("=" * 60)
+        print("               🎬 BOMERTA YOUTUBE - HAUTE QUALITÉ")
+        print("=" * 60)
+        print(f"🔧 yt-dlp: {YT_DLP_COMMAND}")
+        print(f"🔧 FFmpeg: {'✅ Installé' if ffmpeg_disponible else '❌ Manquant'}")
+        print(f"📁 Racine: {ROOT}")
+        print()
+        print("1. 📺 Gestion Vidéos")
+        print("2. 🎬 Gestion Shorts") 
+        print("3. 👥 Gestion Utilisateurs")
+        print("4. 🔧 Options avancées")
+        print("5. 📊 Statuts")
+        print("6. 🔄 Vérifier FFmpeg")
+        print("7. 🚪 Quitter")
+        print()
+        
+        choix = input("Votre choix: ").strip()
+        
+        if choix == "1":
+            menu_gestion("videos")
+        elif choix == "2":
+            menu_gestion("shorts")
+        elif choix == "3":
+            menu_utilisateurs()
+        elif choix == "4":
+            menu_outils_avances()
+        elif choix == "5":
+            menu_statuts()
+        elif choix == "6":
+            ffmpeg_disponible = verifier_ffmpeg()
+            pause()
+        elif choix == "7":
+            print("👋 Au revoir!")
+            break
+        else:
+            print("❌ Choix invalide")
+            pause()
+
+def menu_utilisateurs():
+    """Menu de gestion des utilisateurs"""
+    while True:
+        effacer_ecran()
+        print("👥 GESTION UTILISATEURS")
+        print("=" * 40)
+        print()
+        print("1. 👤 Ajouter un utilisateur")
+        print("2. 📋 Lister les utilisateurs")
+        print("3. 🗑️  Supprimer un utilisateur")
+        print("4. ↩️ Retour")
+        print()
+        
+        choix = input("Votre choix: ").strip()
+        
+        if choix == "1":
+            print()
+            nom = input("Nom de l'utilisateur YouTube (sans @): ").strip()
+            if nom:
+                creer_utilisateur(nom)
+            else:
+                print("❌ Nom invalide")
+            pause()
+        elif choix == "2":
+            print()
+            utilisateurs = liste_utilisateurs()
+            if utilisateurs:
+                print("Utilisateurs existants:")
+                for user in utilisateurs:
+                    fil_videos = charger_fil(user, "videos")
+                    fil_shorts = charger_fil(user, "shorts")
+                    telecharges = charger_telecharges(user)
+                    print(f"  • @{user} (📺{len(fil_videos)} | 🎬{len(fil_shorts)} | 📥{len(telecharges)})")
+            else:
+                print("❌ Aucun utilisateur")
+            pause()
+        elif choix == "3":
+            print()
+            utilisateurs = liste_utilisateurs()
+            if utilisateurs:
+                print("Utilisateurs à supprimer:")
+                for i, user in enumerate(utilisateurs, 1):
+                    print(f"  {i}. @{user}")
+                try:
+                    choix_suppr = int(input("\nNuméro à supprimer: "))
+                    if 1 <= choix_suppr <= len(utilisateurs):
+                        user_suppr = utilisateurs[choix_suppr-1]
+                        if input(f"❓ Confirmer suppression @{user_suppr}? (o/n): ").lower() == 'o':
+                            supprimer_utilisateur(user_suppr)
+                    else:
+                        print("❌ Choix invalide")
+                except ValueError:
+                    print("❌ Entrez un nombre valide")
+            else:
+                print("❌ Aucun utilisateur à supprimer")
+            pause()
+        elif choix == "4":
+            return
+        else:
+            print("❌ Choix invalide")
+            pause()
+
+def menu_gestion(type_contenu):
+    """Menu de gestion des vidéos ou shorts"""
+    nom_type = "vidéos" if type_contenu == "videos" else "shorts"
+    icone = "📺" if type_contenu == "videos" else "🎬"
+    
+    while True:
+        effacer_ecran()
+        print(f"{icone} GESTION {nom_type.upper()}")
+        print("=" * 40)
+        
+        utilisateurs = liste_utilisateurs()
+        if not utilisateurs:
+            print("❌ Aucun utilisateur.")
+            pause()
+            return
+        
+        print("Utilisateurs disponibles:")
+        for i, user in enumerate(utilisateurs, 1):
+            print(f"  {i}. @{user}")
+        print(f"  {len(utilisateurs)+1}. ↩️ Retour")
+        print()
+        
+        try:
+            choix = int(input("Choisir un utilisateur: "))
+            if choix == len(utilisateurs) + 1:
+                return
+            elif 1 <= choix <= len(utilisateurs):
+                utilisateur = utilisateurs[choix-1]
+                menu_actions(utilisateur, type_contenu)
+            else:
+                print("❌ Choix invalide")
+                pause()
+        except ValueError:
+            print("❌ Entrez un nombre valide")
+            pause()
+
+def menu_actions(utilisateur, type_contenu):
+    """Menu d'actions pour un utilisateur spécifique"""
+    nom_type = "vidéos" if type_contenu == "videos" else "shorts"
+    icone = "📺" if type_contenu == "videos" else "🎬"
+    
+    while True:
+        effacer_ecran()
+        print(f"{icone} {nom_type.upper()} - @{utilisateur}")
+        print("=" * 40)
+        print()
+        print("1. 📡 Mettre à jour le fil")
+        print("2. 🎯 SmartMix avancé")
+        print("3. 📥 Télécharger sélection (haute qualité)")
+        print("4. 🧹 Nettoyer doublons")
+        print("5. 📊 Afficher statut")
+        print("6. 🔄 Réinitialiser ancres")
+        print("7. ↩️ Retour")
+        print()
+        
+        choix = input("Votre choix: ").strip()
+        
+        if choix == "1":
+            print()
+            if construire_fil_youtube(utilisateur, type_contenu):
+                print(f"✅ Fil {nom_type} mis à jour!")
+            pause()
+        elif choix == "2":
+            print()
+            try:
+                nombre = int(input(f"Nombre de {nom_type} à sélectionner: "))
+                if smart_mix_amelioré(utilisateur, nombre, type_contenu):
+                    print(f"✅ SmartMix {nom_type} terminé!")
+                pause()
+            except ValueError:
+                print("❌ Nombre invalide")
+                pause()
+        elif choix == "3":
+            print()
+            if telecharger_contenu(utilisateur, type_contenu):
+                print(f"✅ Téléchargement {nom_type} terminé!")
+            pause()
+        elif choix == "4":
+            print()
+            if nettoyer_fil_doublons(utilisateur, type_contenu):
+                print(f"✅ Fil {nom_type} nettoyé!")
+            pause()
+        elif choix == "5":
+            print()
+            afficher_statut_complet(utilisateur)
+            pause()
+        elif choix == "6":
+            print()
+            reinitialiser_ancres(utilisateur, type_contenu)
+            pause()
+        elif choix == "7":
+            return
+        else:
+            print("❌ Choix invalide")
+            pause()
+
+def menu_outils_avances():
+    """Menu des outils avancés"""
+    while True:
+        effacer_ecran()
+        print("🔧 OUTILS AVANCÉS")
+        print("=" * 40)
+        print()
+        print("1. 🗑️  Vider le cache temporaire")
+        print("2. 🔍 Vérifier doublons fichiers")
+        print("3. 🧹 Nettoyer tous les fils")
+        print("4. ↩️ Retour")
+        print()
+        
+        choix = input("Votre choix: ").strip()
+        
+        if choix == "1":
+            print()
+            if DOSSIER_TEMP.exists():
+                shutil.rmtree(DOSSIER_TEMP)
+                DOSSIER_TEMP.mkdir()
+                print("✅ Cache temporaire vidé")
+            else:
+                print("❌ Dossier temp non trouvé")
+            pause()
+        elif choix == "2":
+            print()
+            utilisateurs = liste_utilisateurs()
+            if utilisateurs:
+                for user in utilisateurs:
+                    print(f"\n🔍 Vérification pour @{user}...")
+                    # Fonction simple pour vérifier les doublons
+                    dossier_user = DOSSIER_TELECHARGEMENTS / user
+                    if dossier_user.exists():
+                        fichiers = list(dossier_user.rglob("*.*"))
+                        tailles = {}
+                        doublons = []
+                        for f in fichiers:
+                            if f.is_file():
+                                taille = f.stat().st_size
+                                if taille in tailles:
+                                    doublons.append((tailles[taille], f))
+                                else:
+                                    tailles[taille] = f
+                        if doublons:
+                            print(f"   ⚠️  {len(doublons)} doublons potentiels")
+                        else:
+                            print(f"   ✅ Aucun doublon détecté")
+                    else:
+                        print(f"   📁 Dossier vide")
+            else:
+                print("❌ Aucun utilisateur")
+            pause()
+        elif choix == "3":
+            print()
+            if input("❓ Nettoyer tous les fils des doublons? (o/n): ").lower() == 'o':
+                utilisateurs = liste_utilisateurs()
+                for user in utilisateurs:
+                    nettoyer_fil_doublons(user, "videos")
+                    nettoyer_fil_doublons(user, "shorts")
+                print("✅ Tous les fils nettoyés!")
+            pause()
+        elif choix == "4":
+            return
+        else:
+            print("❌ Choix invalide")
+            pause()
+
+def menu_statuts():
+    """Menu des statuts"""
+    while True:
+        effacer_ecran()
+        print("📊 STATUTS")
+        print("=" * 40)
+        print()
+        print("1. 📈 Statut complet système")
+        print("2. 👤 Statut par utilisateur")
+        print("3. ↩️ Retour")
+        print()
+        
+        choix = input("Votre choix: ").strip()
+        
+        if choix == "1":
+            print()
+            print("📊 STATUT SYSTÈME COMPLET")
+            print("=" * 60)
+            print(f"📁 Dossier racine: {ROOT}")
+            print(f"👥 Utilisateurs: {len(liste_utilisateurs())}")
+            print(f"🔧 yt-dlp: {YT_DLP_COMMAND}")
+            print(f"🔧 FFmpeg: {'✅ Installé' if ffmpeg_disponible else '❌ Manquant'}")
+            
+            # Espace disque
+            total_size = 0
+            for dossier in [DOSSIER_DONNEES, DOSSIER_TELECHARGEMENTS]:
+                if dossier.exists():
+                    for file in dossier.rglob("*"):
+                        if file.is_file():
+                            total_size += file.stat().st_size
+            
+            print(f"💾 Espace utilisé: {total_size / (1024**3):.2f} Go")
+            pause()
+        elif choix == "2":
+            print()
+            utilisateurs = liste_utilisateurs()
+            if utilisateurs:
+                for user in utilisateurs:
+                    afficher_statut_complet(user)
+                    print()
+            else:
+                print("❌ Aucun utilisateur")
+            pause()
+        elif choix == "3":
+            return
+        else:
+            print("❌ Choix invalide")
+            pause()
+
+# ========== LANCEMENT ==========
+if __name__ == "__main__":
+    try:
+        menu_principal()
+    except KeyboardInterrupt:
+        print("\n\n👋 Interruption par l'utilisateur")
+    except Exception as e:
+        print(f"\n❌ Erreur: {e}")
+        import traceback
+        traceback.print_exc()
+        pause()

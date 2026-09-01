@@ -1,0 +1,1416 @@
+﻿import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlparse
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+
+# ============================================================
+# Configuration
+# ============================================================
+def detect_root():
+    """Support running from project root or from scripts/."""
+    here = Path(__file__).resolve()
+    candidates = [here.parent, here.parent.parent]
+    for candidate in candidates:
+        if (candidate / "yt-dlp.exe").exists() or (candidate / "donnees").exists():
+            return candidate
+    return here.parent
+
+
+ROOT = detect_root()
+DOSSIER_DONNEES = ROOT / "donnees"
+DOSSIER_TELECHARGEMENTS = ROOT / "telechargements"
+DOSSIER_LOGS = ROOT / "logs"
+DOSSIER_TEMP = ROOT / "temp"
+CONFIG_COOKIES = DOSSIER_DONNEES / "cookies_config.json"
+YT_DLP_EXE = ROOT / "yt-dlp.exe"
+PLATEFORMES = ("youtube", "instagram", "tiktok")
+YOUTUBE_SCAN_LIMIT = 3000
+YOUTUBE_CONTENT_CHOICES = ("videos", "shorts", "both")
+
+COOKIE_OPTIONS = []
+COOKIE_OPTIONS_PAR_PLATEFORME = {}
+DELAI_ENTRE_TELECHARGEMENTS = 0
+
+for dossier in [DOSSIER_DONNEES, DOSSIER_TELECHARGEMENTS, DOSSIER_LOGS, DOSSIER_TEMP]:
+    dossier.mkdir(parents=True, exist_ok=True)
+
+for plateforme in PLATEFORMES:
+    (DOSSIER_TELECHARGEMENTS / plateforme).mkdir(parents=True, exist_ok=True)
+
+
+# ============================================================
+# Basic helpers
+# ============================================================
+def effacer_ecran():
+    os.system("cls" if os.name == "nt" else "clear")
+
+
+def pause():
+    input("\nAppuyez sur Entree pour continuer...")
+
+
+def afficher_titre(titre, sous_titre=None):
+    effacer_ecran()
+    print("=" * 64)
+    print(titre.center(64))
+    print("=" * 64)
+    if sous_titre:
+        print(sous_titre)
+        print("-" * 64)
+
+
+def maintenant():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def slugify(value, default="item"):
+    value = str(value or "").strip().lower().lstrip("@")
+    value = re.sub(r"[^a-z0-9_-]+", "_", value, flags=re.IGNORECASE)
+    value = re.sub(r"_+", "_", value).strip("._-")
+    return value or default
+
+
+def safe_username(value):
+    """Keep existing usernames readable while removing Windows-invalid chars."""
+    value = str(value or "").strip().lstrip("@")
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", value)
+    value = re.sub(r"\s+", "_", value)
+    return value.strip("._ ") or ""
+
+
+def nom_affiche(utilisateur):
+    return f"@{utilisateur}"
+
+
+def lire_json(path, default):
+    if not path.exists():
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, type(default)) else default
+    except Exception as exc:
+        log_erreur_global(f"Impossible de lire JSON {path}: {exc}")
+        return default
+
+
+def ecrire_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2, ensure_ascii=False)
+
+
+def demander_entier(message, minimum=0, maximum=None):
+    while True:
+        raw = input(message).strip()
+        try:
+            value = int(raw)
+        except ValueError:
+            print("Entrez un nombre valide.")
+            continue
+        if value < minimum:
+            print(f"Minimum: {minimum}")
+            continue
+        if maximum is not None and value > maximum:
+            print(f"Maximum: {maximum}")
+            continue
+        return value
+
+
+def executer_commande(cmd, timeout=300):
+    try:
+        result = subprocess.run(
+            [str(part) for part in cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            shell=False,
+        )
+        return result.returncode, result.stdout, result.stderr
+    except subprocess.TimeoutExpired:
+        return -1, "", "Timeout: la commande a pris trop de temps."
+    except Exception as exc:
+        return -1, "", str(exc)
+
+
+def executer_commande_live(cmd, timeout=None):
+    lignes = []
+    try:
+        process = subprocess.Popen(
+            [str(part) for part in cmd],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            bufsize=1,
+        )
+        started = datetime.now()
+        while True:
+            line = process.stdout.readline() if process.stdout else ""
+            if line:
+                line = line.rstrip()
+                lignes.append(line)
+                print(line)
+
+            if process.poll() is not None:
+                break
+
+            if timeout is not None and (datetime.now() - started).total_seconds() > timeout:
+                process.kill()
+                return -1, "\n".join(lignes), "Timeout: la commande a pris trop de temps."
+
+        if process.stdout:
+            for line in process.stdout:
+                line = line.rstrip()
+                lignes.append(line)
+                print(line)
+        return process.returncode, "\n".join(lignes), "\n".join(lignes)
+    except Exception as exc:
+        return -1, "\n".join(lignes), str(exc)
+
+
+# ============================================================
+# Logs
+# ============================================================
+def log_erreur_global(message):
+    try:
+        DOSSIER_LOGS.mkdir(parents=True, exist_ok=True)
+        with open(DOSSIER_LOGS / "error.log", "a", encoding="utf-8") as handle:
+            handle.write(f"[{maintenant()}] {message}\n")
+    except Exception:
+        pass
+
+
+def log_erreur_utilisateur(utilisateur, plateforme, message):
+    log_erreur_global(f"{utilisateur}/{plateforme}: {message}")
+    try:
+        dossier = DOSSIER_LOGS / utilisateur
+        dossier.mkdir(parents=True, exist_ok=True)
+        with open(dossier / f"{plateforme}.log", "a", encoding="utf-8") as handle:
+            handle.write(f"[{maintenant()}] {message}\n")
+    except Exception:
+        pass
+
+
+def message_erreur_plateforme(plateforme, stderr):
+    details = (stderr or "").lower()
+    if erreur_cookies_navigateur(stderr):
+        return (
+            f"{plateforme.capitalize()} : cookies navigateur inaccessibles. "
+            "Fermez le navigateur ou utilisez un fichier cookies.txt via le menu Connexion / cookies."
+        )
+    if any(token in details for token in ["cookies", "login", "private", "403", "401"]):
+        return f"{plateforme.capitalize()} : contenu prive, connexion requise ou cookies invalides. Renouvelez les cookies via le menu."
+    if plateforme == "instagram" and "unable to extract data" in details:
+        return "Instagram : extraction bloquee. Connectez-vous dans le navigateur et renouvelez les cookies."
+    if plateforme == "tiktok" and any(token in details for token in ["captcha", "rate", "unable to extract"]):
+        return "TikTok : extraction bloquee ou rate limiting. Essayez avec cookies et/ou augmentez le delai."
+    if "unsupported url" in details:
+        return f"{plateforme.capitalize()} : URL non supportee par yt-dlp."
+    if "timeout" in details:
+        return f"{plateforme.capitalize()} : delai depasse."
+    return f"{plateforme.capitalize()} : echec yt-dlp. Voir logs/error.log."
+
+
+# ============================================================
+# yt-dlp / ffmpeg
+# ============================================================
+def trouver_yt_dlp():
+    candidates = [
+        YT_DLP_EXE,
+        ROOT / "scripts" / "yt-dlp.exe",
+        shutil.which("yt-dlp"),
+        shutil.which("yt-dlp.exe"),
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = Path(candidate)
+        if path.exists() or str(candidate).lower().startswith("yt-dlp"):
+            code, stdout, stderr = executer_commande([candidate, "--version"], timeout=30)
+            if code == 0:
+                return str(candidate)
+            log_erreur_global(f"yt-dlp trouve mais inutilisable: {candidate} | {stderr}")
+
+    print("yt-dlp.exe est introuvable.")
+    print(f"Placez yt-dlp.exe dans: {ROOT}")
+    pause()
+    sys.exit(1)
+
+
+def ffmpeg_disponible():
+    code, stdout, stderr = executer_commande(["ffmpeg", "-version"], timeout=15)
+    return code == 0
+
+
+def trouver_gallery_dl():
+    candidates = [
+        ROOT / "venv" / "Scripts" / "gallery-dl.exe",
+        ROOT / "gallery-dl.exe",
+        shutil.which("gallery-dl"),
+        shutil.which("gallery-dl.exe"),
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = Path(candidate)
+        if path.exists() or str(candidate).lower().startswith("gallery-dl"):
+            return str(candidate)
+    return None
+
+
+YT_DLP = trouver_yt_dlp()
+FFMPEG_OK = ffmpeg_disponible()
+GALLERY_DL = trouver_gallery_dl()
+
+
+# ============================================================
+# Cookies
+# ============================================================
+def charger_config_cookies():
+    global COOKIE_OPTIONS, COOKIE_OPTIONS_PAR_PLATEFORME
+    data = lire_json(CONFIG_COOKIES, {"type": "none", "value": None})
+    COOKIE_OPTIONS_PAR_PLATEFORME = {}
+
+    if data.get("type") == "auto_files":
+        for plateforme in PLATEFORMES:
+            detected = detecter_fichier_cookies(plateforme)
+            if detected:
+                COOKIE_OPTIONS_PAR_PLATEFORME[plateforme] = ["--cookies", detected]
+        COOKIE_OPTIONS = []
+        return
+
+    if data.get("type") == "platform_files" and isinstance(data.get("platforms"), dict):
+        for plateforme, value in data["platforms"].items():
+            if plateforme not in PLATEFORMES or not value:
+                continue
+            cookie_file = Path(value)
+            if cookie_file.exists():
+                COOKIE_OPTIONS_PAR_PLATEFORME[plateforme] = ["--cookies", str(cookie_file)]
+        COOKIE_OPTIONS = []
+        return
+
+    if data.get("type") == "browser" and data.get("value"):
+        COOKIE_OPTIONS = ["--cookies-from-browser", data["value"]]
+    elif data.get("type") == "file" and data.get("value"):
+        cookie_file = Path(data["value"])
+        COOKIE_OPTIONS = ["--cookies", str(cookie_file)] if cookie_file.exists() else []
+    else:
+        COOKIE_OPTIONS = []
+
+
+def sauvegarder_config_cookies(kind, value=None):
+    ecrire_json(CONFIG_COOKIES, {"type": kind, "value": value})
+    charger_config_cookies()
+
+
+def sauvegarder_cookies_plateformes(platforms):
+    ecrire_json(CONFIG_COOKIES, {"type": "platform_files", "platforms": platforms})
+    charger_config_cookies()
+
+
+def detecter_fichier_cookies(plateforme):
+    noms = {
+        "youtube": "www.youtube.com_cookies.txt",
+        "instagram": "www.instagram.com_cookies.txt",
+        "tiktok": "www.tiktok.com_cookies.txt",
+    }
+    nom = noms[plateforme]
+    candidates = [
+        ROOT / nom,
+        Path.home() / "Downloads" / nom,
+        Path.home() / "OneDrive" / "Downloads" / nom,
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def assistant_configuration_cookies(force=False):
+    if not force and CONFIG_COOKIES.exists():
+        charger_config_cookies()
+        if any(cookies_actifs(plateforme) for plateforme in PLATEFORMES):
+            return
+
+    afficher_titre("CONFIGURATION COOKIES", "Fichiers attendus: www.youtube.com_cookies.txt, www.instagram.com_cookies.txt, www.tiktok.com_cookies.txt")
+    print("Placez les fichiers cookies dans ce dossier ou collez le chemin complet.")
+    print("Vous pouvez laisser vide une plateforme que vous ne voulez pas utiliser maintenant.")
+    print()
+
+    platforms = {}
+    for plateforme in PLATEFORMES:
+        detected = detecter_fichier_cookies(plateforme)
+        if detected:
+            print(f"{plateforme}: trouve automatiquement -> {detected}")
+            raw = input("Appuyez sur Entree pour accepter, ou collez un autre chemin: ").strip().strip('"')
+            platforms[plateforme] = raw or detected
+            continue
+
+        raw = input(f"Chemin {plateforme} cookies.txt: ").strip().strip('"')
+        if raw:
+            cookie_file = Path(raw)
+            if cookie_file.exists():
+                platforms[plateforme] = str(cookie_file)
+            else:
+                print(f"Fichier introuvable: {cookie_file}")
+
+    if platforms:
+        sauvegarder_cookies_plateformes(platforms)
+        print("Configuration cookies enregistree.")
+    else:
+        sauvegarder_config_cookies("none", None)
+        print("Aucun cookie configure. YouTube public peut fonctionner, Instagram/TikTok seront limites.")
+    pause()
+
+
+def options_cookies(plateforme=None):
+    if plateforme and plateforme in COOKIE_OPTIONS_PAR_PLATEFORME:
+        return COOKIE_OPTIONS_PAR_PLATEFORME[plateforme]
+    return COOKIE_OPTIONS
+
+
+def description_cookies(plateforme=None):
+    data = lire_json(CONFIG_COOKIES, {"type": "none", "value": None})
+    if plateforme:
+        options = options_cookies(plateforme)
+        return " ".join(options) if options else "aucun"
+    if COOKIE_OPTIONS_PAR_PLATEFORME:
+        description = " | ".join(
+            f"{plateforme}: {' '.join(COOKIE_OPTIONS_PAR_PLATEFORME.get(plateforme, [])) or 'aucun'}"
+            for plateforme in PLATEFORMES
+        )
+        return f"auto | {description}" if data.get("type") == "auto_files" else description
+    return " ".join(COOKIE_OPTIONS) if COOKIE_OPTIONS else "aucun"
+
+
+def cookies_actifs(plateforme=None):
+    return bool(options_cookies(plateforme))
+
+
+def ajouter_cookies(cmd, plateforme=None):
+    cookie_options = options_cookies(plateforme)
+    if cookie_options:
+        cmd.extend(cookie_options)
+    return cmd
+
+
+def erreur_cookies_navigateur(stderr):
+    details = (stderr or "").lower()
+    return any(token in details for token in [
+        "could not copy chrome cookie database",
+        "could not find chrome cookies database",
+        "could not copy edge cookie database",
+        "could not copy brave cookie database",
+        "could not copy firefox cookie database",
+        "cookies database",
+    ])
+
+
+def retirer_cookies(cmd):
+    cleaned = []
+    skip_next = False
+    for part in cmd:
+        if skip_next:
+            skip_next = False
+            continue
+        if str(part) in ("--cookies-from-browser", "--cookies"):
+            skip_next = True
+            continue
+        cleaned.append(part)
+    return cleaned
+
+
+def executer_avec_fallback_cookies(cmd, timeout=300, plateforme=None):
+    code, stdout, stderr = executer_commande(cmd, timeout=timeout)
+    if code == 0 or not options_cookies(plateforme) or not erreur_cookies_navigateur(stderr):
+        return code, stdout, stderr
+
+    fallback_cmd = retirer_cookies(cmd)
+    print("Cookies navigateur indisponibles; nouvel essai sans cookies...")
+    log_erreur_global("Cookies navigateur indisponibles; nouvel essai sans cookies.")
+    return executer_commande(fallback_cmd, timeout=timeout)
+
+
+def executer_live_avec_fallback_cookies(cmd, timeout=300, plateforme=None):
+    code, stdout, stderr = executer_commande_live(cmd, timeout=timeout)
+    if code == 0 or not options_cookies(plateforme) or not erreur_cookies_navigateur(stderr):
+        return code, stdout, stderr
+
+    fallback_cmd = retirer_cookies(cmd)
+    print("Cookies navigateur indisponibles; nouvel essai sans cookies...")
+    log_erreur_global("Cookies navigateur indisponibles; nouvel essai sans cookies.")
+    return executer_commande_live(fallback_cmd, timeout=timeout)
+
+
+def menu_cookies():
+    afficher_titre("CONNEXION / COOKIES", f"Configuration actuelle: {description_cookies()}")
+    print("Connectez-vous d'abord dans le navigateur choisi.")
+    print("Pour Instagram et TikTok, un fichier cookies.txt est souvent plus stable.")
+    print()
+    print("1. Brave")
+    print("2. Chrome")
+    print("3. Edge")
+    print("4. Firefox")
+    print("5. Fichier cookies.txt")
+    print("6. Desactiver les cookies")
+    print("7. Fichiers separes par plateforme")
+    print("8. Auto fichiers cookies exportes")
+    print("9. Retour")
+
+    choix = input("\nVotre choix: ").strip()
+    browsers = {"1": "brave", "2": "chrome", "3": "edge", "4": "firefox"}
+
+    if choix in browsers:
+        sauvegarder_config_cookies("browser", browsers[choix])
+        print(f"Cookies persistants configures depuis {browsers[choix]}.")
+        print("Fermez le navigateur si yt-dlp indique que la base cookies est verrouillee.")
+    elif choix == "5":
+        cookie_file = Path(input("Chemin complet du cookies.txt: ").strip().strip('"'))
+        if cookie_file.exists():
+            sauvegarder_config_cookies("file", str(cookie_file))
+            print(f"Cookies persistants configures depuis: {cookie_file}")
+        else:
+            print("Fichier introuvable.")
+    elif choix == "6":
+        sauvegarder_config_cookies("none", None)
+        print("Cookies desactives.")
+    elif choix == "7":
+        assistant_configuration_cookies(force=True)
+        return
+    elif choix == "8":
+        sauvegarder_config_cookies("auto_files", None)
+        print("Detection automatique activee.")
+        print("A chaque lancement, le script cherchera:")
+        print("- www.youtube.com_cookies.txt")
+        print("- www.instagram.com_cookies.txt")
+        print("- www.tiktok.com_cookies.txt")
+        print(f"Dans: {ROOT}, Downloads, et OneDrive\\Downloads.")
+        print("Exportez simplement de nouveaux cookies avec l'extension en gardant ces noms.")
+    elif choix == "9":
+        return
+    else:
+        print("Choix invalide.")
+    pause()
+
+
+# ============================================================
+# Platform and users
+# ============================================================
+def detecter_plateforme(url):
+    url_lower = (url or "").lower()
+    if "youtube.com" in url_lower or "youtu.be" in url_lower:
+        return "youtube"
+    if "instagram.com" in url_lower:
+        return "instagram"
+    if "tiktok.com" in url_lower:
+        return "tiktok"
+    return None
+
+
+def plateforme_a_besoin_cookies(plateforme):
+    return plateforme in {"instagram", "tiktok"}
+
+
+def verifier_cookies_plateforme(plateforme):
+    if not plateforme_a_besoin_cookies(plateforme) or cookies_actifs(plateforme):
+        return True
+
+    print()
+    print(f"{plateforme.capitalize()} fonctionne rarement sans connexion/cookies.")
+    print("Vous pouvez continuer, mais le scan risque d'echouer.")
+    choix = input("Configurer les cookies maintenant? (o/n): ").strip().lower()
+    if choix == "o":
+        menu_cookies()
+    return True
+
+
+def extraire_handle_tiktok(url_source):
+    parsed = urlparse(url_source)
+    parts = [part for part in parsed.path.split("/") if part]
+    for part in parts:
+        if part.startswith("@"):
+            return part
+    return None
+
+
+def normaliser_utilisateur(nom):
+    return safe_username(nom)
+
+
+def dossier_utilisateur(utilisateur):
+    return DOSSIER_DONNEES / utilisateur
+
+
+def fichier_etat(utilisateur, plateforme):
+    return dossier_utilisateur(utilisateur) / f"etat_{plateforme}.json"
+
+
+def fichier_telecharges(utilisateur):
+    return dossier_utilisateur(utilisateur) / "telecharges.json"
+
+
+def etat_initial():
+    return {
+        "derniere_url": None,
+        "source_urls": [],
+        "urls_telechargees": [],
+        "date_dernier": None,
+    }
+
+
+def creer_utilisateur(nom):
+    utilisateur = normaliser_utilisateur(nom)
+    if not utilisateur:
+        print("Nom utilisateur invalide.")
+        return None
+
+    user_dir = dossier_utilisateur(utilisateur)
+    user_dir.mkdir(parents=True, exist_ok=True)
+    for plateforme in PLATEFORMES:
+        path = fichier_etat(utilisateur, plateforme)
+        if not path.exists():
+            ecrire_json(path, etat_initial())
+    telecharges = fichier_telecharges(utilisateur)
+    if not telecharges.exists():
+        ecrire_json(telecharges, {})
+    (DOSSIER_LOGS / utilisateur).mkdir(parents=True, exist_ok=True)
+    return utilisateur
+
+
+def utilisateur_existe(utilisateur):
+    return dossier_utilisateur(utilisateur).is_dir()
+
+
+def lister_utilisateurs():
+    users = []
+    for item in DOSSIER_DONNEES.iterdir():
+        if not item.is_dir():
+            continue
+        if item.name in PLATEFORMES:
+            continue
+        users.append(item.name)
+    return sorted(users)
+
+
+def choisir_ou_creer_utilisateur():
+    users = lister_utilisateurs()
+    if users:
+        print("Utilisateurs existants:")
+        for idx, user in enumerate(users, 1):
+            print(f"  {idx}. {nom_affiche(user)}")
+        print(f"  {len(users) + 1}. Nouvel utilisateur")
+        choix = demander_entier("\nChoisir: ", 1, len(users) + 1)
+        if choix <= len(users):
+            utilisateur = users[choix - 1]
+            creer_utilisateur(utilisateur)
+            return utilisateur
+
+    nom = input("Nom utilisateur unique (@johndoe ou johndoe): ").strip()
+    return creer_utilisateur(nom)
+
+
+def supprimer_utilisateur():
+    users = lister_utilisateurs()
+    if not users:
+        print("Aucun utilisateur.")
+        pause()
+        return
+    for idx, user in enumerate(users, 1):
+        print(f"  {idx}. {nom_affiche(user)}")
+    print(f"  {len(users) + 1}. Retour")
+    choix = demander_entier("\nSupprimer: ", 1, len(users) + 1)
+    if choix == len(users) + 1:
+        return
+    user = users[choix - 1]
+    if input(f"Confirmer suppression de {nom_affiche(user)} ? (o/n): ").strip().lower() != "o":
+        return
+    shutil.rmtree(dossier_utilisateur(user), ignore_errors=True)
+    for plateforme in PLATEFORMES:
+        shutil.rmtree(DOSSIER_TELECHARGEMENTS / plateforme / user, ignore_errors=True)
+    print("Utilisateur supprime.")
+    pause()
+
+
+# ============================================================
+# Migration
+# ============================================================
+def migrer_ancien_format():
+    """Convert old per-channel folders to the new user structure without deleting data."""
+    for item in list(DOSSIER_DONNEES.iterdir()):
+        if not item.is_dir() or item.name in PLATEFORMES:
+            continue
+        utilisateur = normaliser_utilisateur(item.name)
+        if not utilisateur:
+            continue
+
+        # If the folder already contains new state files, just ensure missing files exist.
+        creer_utilisateur(utilisateur)
+
+        old_telecharges = item / "telecharges.json"
+        new_telecharges = fichier_telecharges(utilisateur)
+        if old_telecharges.exists() and new_telecharges.exists():
+            old_data = lire_json(old_telecharges, {})
+            new_data = lire_json(new_telecharges, {})
+            changed = False
+            if old_data:
+                for key, value in old_data.items():
+                    new_key = str(key)
+                    if new_key not in new_data:
+                        if isinstance(value, dict):
+                            value.setdefault("plateforme", "youtube")
+                            value.setdefault("source", utilisateur)
+                            new_data[new_key] = value
+                        else:
+                            new_data[new_key] = {"url": str(value), "plateforme": "youtube", "source": utilisateur}
+                        changed = True
+            if changed:
+                ecrire_json(new_telecharges, new_data)
+
+        # Convert old flat state files if present.
+        for old_name, plateforme in [("etat.json", "youtube"), ("etat_shorts.json", "youtube")]:
+            old_state = item / old_name
+            new_state = fichier_etat(utilisateur, plateforme)
+            if old_state.exists() and new_state.exists():
+                state = lire_json(new_state, etat_initial())
+                if "urls_telechargees" not in state:
+                    state = etat_initial()
+                ecrire_json(new_state, state)
+
+
+# ============================================================
+# State and downloads
+# ============================================================
+def charger_etat(utilisateur, plateforme):
+    creer_utilisateur(utilisateur)
+    state = lire_json(fichier_etat(utilisateur, plateforme), etat_initial())
+    if not isinstance(state.get("urls_telechargees"), list):
+        state["urls_telechargees"] = []
+    if not isinstance(state.get("source_urls"), list):
+        state["source_urls"] = []
+    state.setdefault("derniere_url", None)
+    state.setdefault("date_dernier", None)
+    return state
+
+
+def sauvegarder_etat(utilisateur, plateforme, state):
+    state["urls_telechargees"] = list(dict.fromkeys(state.get("urls_telechargees", [])))
+    state["source_urls"] = list(dict.fromkeys(state.get("source_urls", [])))
+    ecrire_json(fichier_etat(utilisateur, plateforme), state)
+
+
+def enregistrer_url_source(utilisateur, plateforme, url):
+    if not url:
+        return
+    state = charger_etat(utilisateur, plateforme)
+    source_urls = state.get("source_urls", [])
+    if url in source_urls:
+        source_urls.remove(url)
+    source_urls.insert(0, url)
+    state["source_urls"] = source_urls[:20]
+    sauvegarder_etat(utilisateur, plateforme, state)
+
+
+def urls_source_enregistrees(utilisateur, plateforme):
+    state = charger_etat(utilisateur, plateforme)
+    return state.get("source_urls", [])
+
+
+def charger_telecharges(utilisateur):
+    creer_utilisateur(utilisateur)
+    return lire_json(fichier_telecharges(utilisateur), {})
+
+
+def sauvegarder_telecharges(utilisateur, data):
+    ecrire_json(fichier_telecharges(utilisateur), data)
+
+
+def cle_url(url):
+    return slugify(url)[:180]
+
+
+def est_deja_telecharge(utilisateur, plateforme, url):
+    state = charger_etat(utilisateur, plateforme)
+    return url in set(state["urls_telechargees"])
+
+
+def enregistrer_telechargement(utilisateur, plateforme, url, filepath):
+    path = Path(filepath)
+    if not path.exists() or path.suffix.lower() in {".part", ".ytdl"}:
+        return False
+
+    telecharges = charger_telecharges(utilisateur)
+    telecharges[cle_url(url)] = {
+        "url": url,
+        "plateforme": plateforme,
+        "fichier": str(path),
+        "date": maintenant(),
+    }
+    sauvegarder_telecharges(utilisateur, telecharges)
+
+    state = charger_etat(utilisateur, plateforme)
+    if url not in state["urls_telechargees"]:
+        state["urls_telechargees"].append(url)
+    state["derniere_url"] = url
+    state["date_dernier"] = maintenant()
+    sauvegarder_etat(utilisateur, plateforme, state)
+    return True
+
+
+# ============================================================
+# Scan and SmartMix
+# ============================================================
+def normaliser_url_scan(lien, url_source, plateforme):
+    lien = (lien or "").strip()
+    if lien.startswith("http"):
+        return lien
+    if lien.startswith("/"):
+        parsed = urlparse(url_source)
+        host = parsed.netloc
+        if host:
+            return f"{parsed.scheme or 'https'}://{host}{lien}"
+    if plateforme == "youtube" and re.fullmatch(r"[A-Za-z0-9_-]{6,}", lien):
+        if "/shorts" in url_source:
+            return f"https://www.youtube.com/shorts/{lien}"
+        return f"https://www.youtube.com/watch?v={lien}"
+    if plateforme == "instagram" and re.fullmatch(r"[A-Za-z0-9_-]{5,}", lien):
+        return f"https://www.instagram.com/reel/{lien}/"
+    if plateforme == "tiktok" and re.fullmatch(r"\d{8,}", lien):
+        handle = extraire_handle_tiktok(url_source)
+        if handle:
+            return f"https://www.tiktok.com/{handle}/video/{lien}"
+    return url_source
+
+
+def type_youtube_depuis_url(url):
+    return "shorts" if "/shorts/" in (url or "").lower() or "/shorts" in (url or "").lower() else "videos"
+
+
+def url_youtube_section(url, section):
+    parsed = urlparse(url)
+    path = parsed.path.rstrip("/")
+    if not path:
+        return url
+    lowered = path.lower()
+    if any(marker in lowered for marker in ["/watch", "/shorts/", "/playlist"]):
+        return url
+    if lowered.endswith("/videos") or lowered.endswith("/shorts") or lowered.endswith("/streams"):
+        base = path.rsplit("/", 1)[0]
+    else:
+        base = path
+    return f"{parsed.scheme or 'https'}://{parsed.netloc}{base}/{section}"
+
+
+def sections_youtube_a_scanner(url, type_contenu="both"):
+    lowered = (url or "").lower()
+    if "/watch" in lowered or "/playlist" in lowered:
+        return [("videos", url)]
+    if "/shorts/" in lowered or lowered.rstrip("/").endswith("/shorts"):
+        return [("shorts", url)]
+    if lowered.rstrip("/").endswith("/videos"):
+        return [("videos", url)]
+    sections = []
+    if type_contenu in {"videos", "both"}:
+        sections.append(("videos", url_youtube_section(url, "videos")))
+    if type_contenu in {"shorts", "both"}:
+        sections.append(("shorts", url_youtube_section(url, "shorts")))
+    return sections
+
+
+def options_scan_plateforme(plateforme):
+    options = [
+        "--extractor-retries",
+        "3",
+        "--socket-timeout",
+        "20",
+    ]
+    if plateforme == "youtube":
+        options.extend(["--extractor-args", "youtube:skip=webpage"])
+    return options
+
+
+def url_gallery_dl(url, plateforme):
+    if plateforme != "instagram":
+        return url
+    parsed = urlparse(url)
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) == 1 and not parts[0] in {"p", "reel", "tv", "stories"}:
+        return f"https://www.instagram.com/{parts[0]}/posts/"
+    return url
+
+
+def scanner_gallery_dl(url, utilisateur, plateforme, limite=200):
+    if plateforme not in {"instagram", "tiktok"} or not GALLERY_DL:
+        return []
+
+    cookie_options = options_cookies(plateforme)
+    cmd = [
+        GALLERY_DL,
+        "-j",
+        "--range",
+        f"1-{limite}",
+    ]
+    if cookie_options and cookie_options[0] == "--cookies":
+        cmd.extend(["--cookies", cookie_options[1]])
+    cmd.append(url_gallery_dl(url, plateforme))
+
+    print(f"Fallback gallery-dl pour {plateforme}...")
+    code, stdout, stderr = executer_commande(cmd, timeout=300)
+    if code != 0 or not stdout.strip():
+        log_erreur_utilisateur(utilisateur, plateforme, f"gallery-dl echoue: {url} | {stderr}")
+        return []
+
+    try:
+        payload = json.loads(stdout)
+    except Exception as exc:
+        log_erreur_utilisateur(utilisateur, plateforme, f"gallery-dl JSON invalide: {exc}")
+        return []
+
+    videos = []
+    seen = set()
+    for entry in payload:
+        if not isinstance(entry, list) or not entry:
+            continue
+        meta = entry[-1] if isinstance(entry[-1], dict) else {}
+        media_url = meta.get("video_url")
+        if not media_url and len(entry) >= 3 and isinstance(entry[1], str):
+            candidate = entry[1]
+            if candidate.startswith("ytdl:") or ".mp4" in candidate.lower():
+                media_url = candidate.removeprefix("ytdl:")
+        if not media_url:
+            continue
+
+        post_url = meta.get("post_url") or meta.get("url") or media_url
+        if post_url in seen:
+            continue
+        seen.add(post_url)
+
+        title = meta.get("description") or meta.get("title") or meta.get("shortcode") or "Video Instagram/TikTok"
+        title = " ".join(str(title).split())
+        videos.append({
+            "titre": title[:120] or "Video Instagram/TikTok",
+            "url": post_url,
+            "download_url": media_url,
+        })
+
+    return videos
+
+
+def scanner_yt_dlp(url, utilisateur, plateforme, limite):
+    cmd = [
+        YT_DLP,
+        "--flat-playlist",
+        "--playlist-end",
+        str(limite),
+        "--print",
+        "%(title)s|||%(url)s",
+        "--no-warnings",
+        "--ignore-errors",
+        *options_scan_plateforme(plateforme),
+        url,
+    ]
+    ajouter_cookies(cmd, plateforme)
+    code, stdout, stderr = executer_avec_fallback_cookies(cmd, timeout=600, plateforme=plateforme)
+
+    if code != 0 or not stdout.strip():
+        direct = [
+            YT_DLP,
+            "--print",
+            "%(title)s|||%(webpage_url)s",
+            "--no-warnings",
+            "--ignore-errors",
+            *options_scan_plateforme(plateforme),
+            url,
+        ]
+        ajouter_cookies(direct, plateforme)
+        code, stdout, stderr = executer_avec_fallback_cookies(direct, timeout=600, plateforme=plateforme)
+
+    if code != 0:
+        return code, [], stderr
+
+    videos = []
+    seen = set()
+    for line in stdout.splitlines():
+        if "|||" not in line:
+            continue
+        title, link = line.split("|||", 1)
+        link = normaliser_url_scan(link, url, plateforme)
+        if link in seen:
+            continue
+        seen.add(link)
+        videos.append({"titre": title.strip() or "Sans titre", "url": link})
+    return code, videos, stderr
+
+
+def scanner_youtube(url, utilisateur, limite, type_contenu="both"):
+    videos = []
+    seen = set()
+    last_stderr = ""
+
+    for content_type, section_url in sections_youtube_a_scanner(url, type_contenu):
+        print(f"  - Scan YouTube {content_type}: {section_url}")
+        code, section_videos, stderr = scanner_yt_dlp(section_url, utilisateur, "youtube", limite)
+        last_stderr = stderr
+        if code != 0:
+            continue
+        for video in section_videos:
+            key = video["url"]
+            if key in seen:
+                continue
+            seen.add(key)
+            video["content_type"] = content_type
+            videos.append(video)
+
+    if not videos and last_stderr:
+        message = message_erreur_plateforme("youtube", last_stderr)
+        print(message)
+        log_erreur_utilisateur(utilisateur, "youtube", f"Scan echoue: {url} | {last_stderr}")
+
+    state = charger_etat(utilisateur, "youtube")
+    done = set(state["urls_telechargees"])
+    return [video for video in videos if video["url"] not in done]
+
+
+def scanner_plateforme(url, utilisateur, limite=None, type_contenu_youtube="both"):
+    plateforme = detecter_plateforme(url)
+    if not plateforme:
+        print("Plateforme non reconnue.")
+        return None, []
+
+    if limite is None:
+        limite = YOUTUBE_SCAN_LIMIT if plateforme == "youtube" else 200
+
+    if plateforme == "youtube":
+        return plateforme, scanner_youtube(url, utilisateur, limite, type_contenu_youtube)
+
+    code, videos, stderr = scanner_yt_dlp(url, utilisateur, plateforme, limite)
+    if code != 0:
+        fallback_videos = scanner_gallery_dl(url, utilisateur, plateforme, limite=limite)
+        if fallback_videos:
+            state = charger_etat(utilisateur, plateforme)
+            done = set(state["urls_telechargees"])
+            return plateforme, [video for video in fallback_videos if video["url"] not in done]
+
+        message = message_erreur_plateforme(plateforme, stderr)
+        print(message)
+        log_erreur_utilisateur(utilisateur, plateforme, f"Scan echoue: {url} | {stderr}")
+        return plateforme, []
+
+    state = charger_etat(utilisateur, plateforme)
+    done = set(state["urls_telechargees"])
+    videos = [video for video in videos if video["url"] not in done]
+    if not videos:
+        fallback_videos = scanner_gallery_dl(url, utilisateur, plateforme, limite=limite)
+        videos = [video for video in fallback_videos if video["url"] not in done]
+    return plateforme, videos
+
+
+def choisir_type_contenu_youtube():
+    print("\nType de contenu YouTube a scanner/telecharger:")
+    print("  1. Videos longues uniquement")
+    print("  2. Shorts / reels uniquement")
+    print("  3. Les deux")
+    choix = demander_entier("\nVotre choix: ", 1, 3)
+    return YOUTUBE_CONTENT_CHOICES[choix - 1]
+
+
+def libelle_type_contenu_youtube(type_contenu):
+    labels = {
+        "videos": "videos longues",
+        "shorts": "shorts/reels",
+        "both": "videos + shorts/reels",
+    }
+    return labels.get(type_contenu, labels["both"])
+def smartmix(utilisateur, plateforme, videos, nombre):
+    if nombre <= 0:
+        return []
+    state = charger_etat(utilisateur, plateforme)
+    done = set(state["urls_telechargees"])
+    return [video for video in videos if video["url"] not in done][:nombre]
+
+
+def afficher_resume_videos(plateforme, videos):
+    if plateforme == "youtube":
+        total_videos = sum(1 for video in videos if video.get("content_type") == "videos")
+        total_shorts = sum(1 for video in videos if video.get("content_type") == "shorts")
+        print(f"Nouveaux elements: {len(videos)} (videos: {total_videos}, shorts/reels: {total_shorts})")
+    else:
+        print(f"Nouveaux elements: {len(videos)}")
+
+
+def demander_url_source(utilisateur, plateforme):
+    urls = urls_source_enregistrees(utilisateur, plateforme)
+    if urls:
+        print()
+        print(f"URLs {plateforme} enregistrees pour {nom_affiche(utilisateur)}:")
+        for idx, saved_url in enumerate(urls[:10], 1):
+            print(f"  {idx}. {saved_url}")
+        print(f"  {len(urls[:10]) + 1}. Nouvelle URL")
+        choix = demander_entier("\nChoisir URL: ", 1, len(urls[:10]) + 1)
+        if choix <= len(urls[:10]):
+            return urls[choix - 1]
+
+    return input(f"URL source {plateforme}: ").strip()
+
+
+# ============================================================
+# Download
+# ============================================================
+def build_download_cmd(plateforme, urls_file, output_dir, result_file):
+    template = str(output_dir / "%(title).80s_%(id).40s.%(ext)s")
+    cmd = [
+        YT_DLP,
+        "--batch-file",
+        str(urls_file),
+        "--output",
+        template,
+        "--print-to-file",
+        "after_move:%(original_url)s|||%(filepath)s",
+        str(result_file),
+        "--newline",
+        "--no-warnings",
+        "--ignore-errors",
+        "--continue",
+        "--no-overwrites",
+        "--restrict-filenames",
+        "--embed-metadata",
+        "--retries",
+        "10",
+        "--fragment-retries",
+        "10",
+    ]
+
+    if plateforme == "youtube":
+        if FFMPEG_OK:
+            cmd.extend([
+                "--format",
+                "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+                "--merge-output-format",
+                "mp4",
+                "--concurrent-fragments",
+                "8",
+            ])
+        else:
+            cmd.extend(["--format", "best[height<=1080]/best"])
+    else:
+        cmd.extend(["--format", "best", "--no-playlist"])
+
+    if DELAI_ENTRE_TELECHARGEMENTS > 0:
+        cmd.extend([
+            "--sleep-interval",
+            str(DELAI_ENTRE_TELECHARGEMENTS),
+            "--max-sleep-interval",
+            str(DELAI_ENTRE_TELECHARGEMENTS),
+        ])
+
+    ajouter_cookies(cmd, plateforme)
+    return cmd
+
+
+def dossier_sortie_selection(utilisateur, plateforme, selection):
+    if plateforme == "youtube":
+        content_type = selection[0].get("content_type", "videos") if selection else "videos"
+        return DOSSIER_TELECHARGEMENTS / plateforme / utilisateur / content_type
+    return DOSSIER_TELECHARGEMENTS / plateforme / utilisateur
+
+
+def telecharger_selection_groupe(utilisateur, plateforme, selection):
+    if not selection:
+        print("Aucune selection.")
+        return False
+
+    output_dir = dossier_sortie_selection(utilisateur, plateforme, selection)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    suffix = selection[0].get("content_type", "standard") if selection else "standard"
+    urls_file = DOSSIER_TEMP / f"urls_{utilisateur}_{plateforme}_{suffix}.txt"
+    result_file = DOSSIER_TEMP / f"resultats_{utilisateur}_{plateforme}_{suffix}.txt"
+
+    download_urls = [item.get("download_url") or item["url"] for item in selection]
+    url_to_original = {
+        (item.get("download_url") or item["url"]): item["url"]
+        for item in selection
+    }
+    urls_file.write_text("\n".join(download_urls) + "\n", encoding="utf-8")
+    if result_file.exists():
+        result_file.unlink()
+
+    cmd = build_download_cmd(plateforme, urls_file, output_dir, result_file)
+    print(f"\nTelechargement vers: {output_dir}")
+    print("Progression yt-dlp en direct:")
+    code, stdout, stderr = executer_live_avec_fallback_cookies(
+        cmd,
+        timeout=max(1200, len(selection) * 600),
+        plateforme=plateforme,
+    )
+
+    try:
+        urls_file.unlink(missing_ok=True)
+    except TypeError:
+        if urls_file.exists():
+            urls_file.unlink()
+
+    if code != 0:
+        message = message_erreur_plateforme(plateforme, stderr)
+        print(message)
+        log_erreur_utilisateur(utilisateur, plateforme, f"Telechargement echoue | {stderr}")
+
+    results = {}
+    if result_file.exists():
+        for line in result_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "|||" not in line:
+                continue
+            url, file_path = line.split("|||", 1)
+            original_url = url_to_original.get(url.strip(), url.strip())
+            results[original_url] = file_path.strip()
+        result_file.unlink()
+
+    confirmed = 0
+    for item in selection:
+        file_path = results.get(item["url"])
+        if file_path and enregistrer_telechargement(utilisateur, plateforme, item["url"], file_path):
+            confirmed += 1
+
+    if confirmed == 0:
+        print("Aucun fichier complet confirme. L'etat n'a pas ete modifie.")
+        return False
+
+    print(f"{confirmed} fichier(s) confirme(s) et enregistre(s).")
+    return True
+
+
+def telecharger_selection(utilisateur, plateforme, selection):
+    if plateforme != "youtube":
+        return telecharger_selection_groupe(utilisateur, plateforme, selection)
+
+    groupes = {}
+    for item in selection:
+        groupes.setdefault(item.get("content_type", type_youtube_depuis_url(item["url"])), []).append(item)
+
+    ok = False
+    for content_type in ["videos", "shorts"]:
+        groupe = groupes.get(content_type, [])
+        if not groupe:
+            continue
+        print(f"\n=== YouTube {content_type}: {len(groupe)} element(s) ===")
+        ok = telecharger_selection_groupe(utilisateur, plateforme, groupe) or ok
+    return ok
+
+
+# ============================================================
+# Menus
+# ============================================================
+def nouvelle_url():
+    afficher_titre("NOUVELLE URL", "Collez une URL de chaine, profil, playlist, post, reel ou video.")
+    utilisateur = choisir_ou_creer_utilisateur()
+    if not utilisateur:
+        pause()
+        return
+
+    url = input("URL YouTube / Instagram / TikTok: ").strip()
+    plateforme = detecter_plateforme(url)
+    if not plateforme:
+        print("URL non reconnue.")
+        pause()
+        return
+
+    verifier_cookies_plateforme(plateforme)
+    type_contenu_youtube = choisir_type_contenu_youtube() if plateforme == "youtube" else "both"
+
+    if plateforme == "youtube":
+        print(f"\nScan {plateforme} en cours ({libelle_type_contenu_youtube(type_contenu_youtube)})...")
+    else:
+        print(f"\nScan {plateforme} en cours...")
+    plateforme, videos = scanner_plateforme(url, utilisateur, type_contenu_youtube=type_contenu_youtube)
+    if not plateforme:
+        pause()
+        return
+    enregistrer_url_source(utilisateur, plateforme, url)
+
+    print(f"\nUtilisateur: {nom_affiche(utilisateur)}")
+    print(f"Plateforme: {plateforme}")
+    afficher_resume_videos(plateforme, videos)
+    for idx, video in enumerate(videos[:10], 1):
+        prefix = f"[{video.get('content_type')}]" if plateforme == "youtube" else ""
+        print(f"  {idx}. {prefix} {video['titre'][:90]}".strip())
+
+    if not videos:
+        pause()
+        return
+
+    qty = demander_entier(f"\nCombien telecharger? (0-{len(videos)}): ", 0, len(videos))
+    selection = smartmix(utilisateur, plateforme, videos, qty)
+    if not selection:
+        pause()
+        return
+
+    if input("Telecharger maintenant? (o/n): ").strip().lower() == "o":
+        telecharger_selection(utilisateur, plateforme, selection)
+    pause()
+
+
+def gerer_utilisateurs():
+    while True:
+        afficher_titre("GESTION UTILISATEURS")
+        print("1. Lister")
+        print("2. Ajouter")
+        print("3. Supprimer")
+        print("4. Retour")
+        choix = input("\nVotre choix: ").strip()
+        if choix == "1":
+            users = lister_utilisateurs()
+            if users:
+                for user in users:
+                    print(f"- {nom_affiche(user)}")
+            else:
+                print("Aucun utilisateur.")
+            pause()
+        elif choix == "2":
+            nom = input("Nom utilisateur: ").strip()
+            user = creer_utilisateur(nom)
+            if user:
+                print(f"Utilisateur {nom_affiche(user)} pret.")
+            pause()
+        elif choix == "3":
+            supprimer_utilisateur()
+        elif choix == "4":
+            return
+        else:
+            print("Choix invalide.")
+            pause()
+
+
+def reprendre_telechargement():
+    afficher_titre("REPRISE SMARTMIX", "Choisissez un utilisateur, une plateforme, puis une URL source.")
+    users = lister_utilisateurs()
+    if not users:
+        print("Aucun utilisateur.")
+        pause()
+        return
+
+    for idx, user in enumerate(users, 1):
+        print(f"  {idx}. {nom_affiche(user)}")
+    user_idx = demander_entier("\nUtilisateur: ", 1, len(users))
+    utilisateur = users[user_idx - 1]
+
+    for idx, plateforme in enumerate(PLATEFORMES, 1):
+        print(f"  {idx}. {plateforme}")
+    platform_idx = demander_entier("\nPlateforme: ", 1, len(PLATEFORMES))
+    plateforme_attendue = PLATEFORMES[platform_idx - 1]
+
+    url = demander_url_source(utilisateur, plateforme_attendue)
+    plateforme = detecter_plateforme(url)
+    if plateforme != plateforme_attendue:
+        print("L'URL ne correspond pas a la plateforme choisie.")
+        pause()
+        return
+    enregistrer_url_source(utilisateur, plateforme, url)
+
+    verifier_cookies_plateforme(plateforme)
+    type_contenu_youtube = choisir_type_contenu_youtube() if plateforme == "youtube" else "both"
+    if plateforme == "youtube":
+        print(f"\nScan {plateforme} en cours ({libelle_type_contenu_youtube(type_contenu_youtube)})...")
+    else:
+        print(f"\nScan {plateforme} en cours...")
+    plateforme, videos = scanner_plateforme(url, utilisateur, type_contenu_youtube=type_contenu_youtube)
+    afficher_resume_videos(plateforme, videos)
+    if not videos:
+        pause()
+        return
+    qty = demander_entier(f"Combien telecharger? (0-{len(videos)}): ", 0, len(videos))
+    selection = smartmix(utilisateur, plateforme, videos, qty)
+    if selection:
+        telecharger_selection(utilisateur, plateforme, selection)
+    pause()
+
+
+def voir_logs():
+    afficher_titre("LOGS")
+    global_log = DOSSIER_LOGS / "error.log"
+    if global_log.exists():
+        lignes = global_log.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+        print("\n".join(lignes) if lignes else "Log vide.")
+    else:
+        print("Aucun log global.")
+    pause()
+
+
+def configurer_delai():
+    global DELAI_ENTRE_TELECHARGEMENTS
+    DELAI_ENTRE_TELECHARGEMENTS = demander_entier("Delai en secondes entre telechargements: ", 0, 3600)
+    print(f"Delai configure: {DELAI_ENTRE_TELECHARGEMENTS}s")
+    pause()
+
+
+def menu_principal():
+    charger_config_cookies()
+    assistant_configuration_cookies()
+    migrer_ancien_format()
+    while True:
+        afficher_titre("SMART DOWNLOADER", "YouTube / Instagram / TikTok")
+        print(f"Projet : {ROOT}")
+        print(f"yt-dlp : {YT_DLP}")
+        print(f"gallery-dl: {GALLERY_DL or 'non - fallback Instagram/TikTok desactive'}")
+        print(f"FFmpeg : {'oui' if FFMPEG_OK else 'non - YouTube utilisera best sans fusion'}")
+        print(f"Cookies: {description_cookies()}")
+        print(f"Delai  : {DELAI_ENTRE_TELECHARGEMENTS}s")
+        print(f"Profils: {len(lister_utilisateurs())}")
+        print()
+        print("Actions")
+        print("-" * 64)
+        print("1. Scanner une nouvelle URL")
+        print("2. Reprendre avec SmartMix")
+        print("3. Gerer les utilisateurs")
+        print("4. Connexion / cookies")
+        print("5. Voir les logs")
+        print("6. Delai entre telechargements")
+        print("7. Quitter")
+        print()
+        choix = input("\nVotre choix: ").strip()
+        if choix == "1":
+            nouvelle_url()
+        elif choix == "2":
+            reprendre_telechargement()
+        elif choix == "3":
+            gerer_utilisateurs()
+        elif choix == "4":
+            menu_cookies()
+        elif choix == "5":
+            voir_logs()
+        elif choix == "6":
+            configurer_delai()
+        elif choix == "7":
+            print("Au revoir.")
+            break
+        else:
+            print("Choix invalide.")
+            pause()
+
+
+if __name__ == "__main__":
+    try:
+        menu_principal()
+    except KeyboardInterrupt:
+        print("\nInterruption par l'utilisateur.")
+    except Exception as exc:
+        message = f"Erreur inattendue: {exc}"
+        print(message)
+        log_erreur_global(message)
+        pause()
+
+
